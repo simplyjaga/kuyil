@@ -36,6 +36,10 @@ Redis ecosystem — host defaults to `127.0.0.1`, port to `6380`.
 | `EXPIREAT key unix-seconds` | Set an absolute deadline (`1`/`0`) |
 | `DEL key [key ...]` | Delete keys; returns count removed |
 
+The CLI sends every argument as a string, so `SET k 5` and `SET k '5'`
+both store the string `"5"`, as in Redis. Only clients that build
+msgpack requests in code can store real ints, floats or booleans.
+
 ### Example session
 
 ```

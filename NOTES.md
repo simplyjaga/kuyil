@@ -75,6 +75,31 @@ Learnings collected while reimplementing Redis internals.
   bare values — the seed of Redis's robj, which carries type, encoding,
   and LRU metadata alongside the value.
 
+### Value types: the server keeps them, the CLI sends only strings
+
+- The server is type-preserving: decoder.feed() returns native Python
+  types from msgpack, StoreEntry.value is typed `object` on purpose, and
+  GET returns the stored value unconverted. An int stored comes back as
+  an int, a str as a str — msgpack has distinct wire types for them
+  (5 → \x05, "5" → \xa1 5).
+- The CLI cannot send anything but strings: shlex.split always yields
+  str, so `SET k 5`, `SET k '5'` and `SET k "5"` produce identical bytes
+  and store the string "5". Quotes only group words (keep spaces in one
+  argument); they never carry a type. Even if the user means an int, the
+  intent is lost at shlex, and the value is a string end to end.
+- Only programmatic clients (msgpack.packb(['SET', 'k', 5])) can store
+  real ints/floats/bools/nil.
+- Commands that need a number convert at the command boundary — EXPIRE,
+  EXPIREAT and SET's EX use float(), which accepts both "5" and 5. This
+  is the same model as Redis, which parses string args with string2ll.
+- Net effect: through our CLI Kuyil behaves exactly like Redis, where
+  values are always strings. Typed values are a Kuyil-only capability
+  that the CLI doesn't use.
+- Known display gap: the CLI uses print(), so a stored int 5 and a
+  stored string "5" (or None and "None") look identical. repr() output,
+  like redis-cli's (integer) / quoted strings, would make it visible.
+- Keys are not type-agnostic: SET rejects non-str keys, like Redis.
+
 ### Event loop & concurrency
 
 - Single-threaded: Linux epoll watches the listen socket plus every
