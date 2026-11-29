@@ -25,6 +25,12 @@ Learnings collected while reimplementing Redis internals.
   rewrites relative expirations into absolute EXPIREAT deadlines before
   logging — matching real Redis's PEXPIREAT rewrite so a replay doesn't
   restart the clock.
+- **Visible value types instead of hidden encodings** — Redis stores
+  every value as a string and keeps a private encoding (int / embstr /
+  raw); GET always returns a string. Kuyil currently stores the msgpack
+  type as-is, so a programmatic client gets an int back for an int. Not
+  yet decided whether to switch to the Redis model when implementing the
+  object/encoding episode (see "Redis objects: type vs encoding").
 
 ## Topic notes
 
@@ -99,6 +105,55 @@ Learnings collected while reimplementing Redis internals.
   stored string "5" (or None and "None") look identical. repr() output,
   like redis-cli's (integer) / quoted strings, would make it visible.
 - Keys are not type-agnostic: SET rejects non-str keys, like Redis.
+
+### Redis objects: type vs encoding
+
+- Redis wraps every value in an object (robj) with two separate fields:
+  - type: the client-facing data structure (string, list, hash, set,
+    zset). It decides which commands are allowed; a wrong command gives
+    WRONGTYPE.
+  - encoding: the private in-memory layout, chosen by Redis and free to
+    change without the client noticing.
+- Many commands point to one type; each type has several encodings:
+
+  ```
+  SET GET INCR APPEND   -> string -> int | embstr | raw
+  LPUSH RPUSH LPOP LSET -> list   -> listpack | quicklist
+  HSET HGET HINCRBY     -> hash   -> listpack | hashtable
+  SADD SREM SISMEMBER   -> set    -> intset | listpack | hashtable
+  ZADD ZINCRBY ZRANGE   -> zset   -> listpack | skiplist
+  ```
+
+- The type comes from the command family that created the key, not the
+  command name. Naming trap: the SET command creates a string; the set
+  type comes from SADD.
+- Strings: the encoding comes from the value. An integer that fits in a
+  signed 64-bit long gets int, short strings embstr (<= 44 bytes), long
+  ones raw. Floats get no special encoding: "3.14" is embstr, and
+  INCRBYFLOAT parses the string and stores a string back.
+- Collections: the encoding comes mostly from size. Small ones use
+  compact arrays (listpack, intset); past configurable thresholds they
+  switch to hash tables / skiplists. Conversions are mostly one-way
+  (APPEND turns int into raw; Redis doesn't shrink a hashtable back).
+- INCR: check type is string (else WRONGTYPE) -> parse the value as an
+  integer (the int encoding is a fast path; a raw "12" also parses) ->
+  add 1 -> store with int encoding. GET still returns the string form.
+  Each type has its own increments (INCR*, HINCRBY, ZINCRBY).
+- Why Redis hides the type instead of returning 12 as an int: one value
+  serves many commands (INCR, APPEND, GETRANGE, SETBIT read the same
+  bytes differently); encodings change, so an exposed type would flip
+  between int and string for the same key; languages disagree on int
+  ranges (JS is exact only to 2^53); the int encoding still saves memory
+  (value kept in the pointer field, shared objects for 0-9999); and a
+  one-data-type protocol (RESP2 bulk strings) is trivial to implement.
+- Applications using Redis therefore convert values themselves
+  (int(r.get(...))), based on their own data model. Integer *replies*
+  (INCR, DEL, TTL) are the exception: they come back as real ints.
+- Kuyil today: StoreEntry has only `value`. Following Redis would mean
+  adding private type/encoding fields, deciding the encoding at SET
+  time, implementing INCR/DECR on top, and returning strings from GET.
+  msgpack also shows the cross-language risk concretely: packb(2**64)
+  raises OverflowError, while the same number as a string is fine.
 
 ### Event loop & concurrency
 
